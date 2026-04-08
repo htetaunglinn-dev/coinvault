@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Lockfile (omit from version control if desired)
+package-lock.json
+
+# Build output
+.next/
+out/
+dist/
+build/
+
+# Misc
+.DS_Store
+*.log

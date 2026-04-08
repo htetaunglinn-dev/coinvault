@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Badge } from "@/components/ui/badge"
 import { CoinVaultLogo } from "@/components/CoinVault-logo"
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
+import { WalletBalancesPanel } from "@/components/wallet-balances-panel"
 
 export function Navbar() {
   const pathname = usePathname()
@@ -25,8 +25,12 @@ export function Navbar() {
     connectWallet,
     disconnectWallet,
     isConnected,
-    networkName,
     refreshBalances,
+    ethBalance,
+    dETHBalance,
+    sETHBalance,
+    balancesLoading,
+    balancesError,
   } = useWeb3()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [scrolled, setScrolled] = useState(false)
@@ -54,10 +58,6 @@ export function Navbar() {
   useEffect(() => {
     setMobileMenuOpen(false)
   }, [pathname])
-
-  const formatBalance = (balance: string) => {
-    return Number.parseFloat(balance).toFixed(4)
-  }
 
   const copyAddress = () => {
     if (account) {
@@ -109,28 +109,6 @@ export function Navbar() {
             <div className="flex items-center space-x-4">
               {isConnected ? (
                 <div className="flex items-center space-x-3">
-                  <TooltipProvider>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <div className="hidden lg:flex items-center space-x-3 bg-lightblue-50 px-4 py-2 rounded-lg">
-                          
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-6 w-6 text-lightblue-500 hover:text-lightblue-700"
-                            onClick={handleRefresh}
-                            disabled={isRefreshing}
-                          >
-                            <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
-                          </Button>
-                        </div>
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        <p>Your wallet balances</p>
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
-
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button variant="outline" className="border-lightblue-200 bg-white hover:bg-lightblue-50">
@@ -181,7 +159,28 @@ export function Navbar() {
                           {account ? `${account.substring(0, 6)}...${account.substring(account.length - 4)}` : ""}
                         </div>
 
-                      
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="text-sm font-medium text-lightblue-700">Balances</span>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-lightblue-500 hover:text-lightblue-700"
+                            onClick={handleRefresh}
+                            disabled={isRefreshing || balancesLoading}
+                            aria-label="Refresh balances"
+                          >
+                            <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
+                          </Button>
+                        </div>
+                        <WalletBalancesPanel
+                          variant="dropdown"
+                          ethBalance={ethBalance}
+                          dETHBalance={dETHBalance}
+                          sETHBalance={sETHBalance}
+                          loading={balancesLoading}
+                          error={balancesError}
+                          className="rounded-md border border-lightblue-100 bg-white/80 px-3 py-2"
+                        />
                       </div>
 
                       <DropdownMenuSeparator />
@@ -221,9 +220,34 @@ export function Navbar() {
                       </Badge>
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-56">
-                    <DropdownMenuLabel>Wallet Balances</DropdownMenuLabel>
-                    <DropdownMenuSeparator />
+                  <DropdownMenuContent align="end" className="w-72">
+                    <DropdownMenuLabel className="flex items-center justify-between">
+                      <span>Wallet balances</span>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7 text-lightblue-500"
+                        onClick={(e) => {
+                          e.preventDefault()
+                          void handleRefresh()
+                        }}
+                        disabled={isRefreshing || balancesLoading}
+                        aria-label="Refresh balances"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
+                      </Button>
+                    </DropdownMenuLabel>
+                    <div className="px-2 pb-2">
+                      <WalletBalancesPanel
+                        variant="dropdown"
+                        ethBalance={ethBalance}
+                        dETHBalance={dETHBalance}
+                        sETHBalance={sETHBalance}
+                        loading={balancesLoading}
+                        error={balancesError}
+                        className="rounded-md border border-lightblue-100 bg-lightblue-50/50 px-3 py-2"
+                      />
+                    </div>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem onClick={disconnectWallet} className="cursor-pointer text-red-500">
                       <LogOut className="mr-2 h-4 w-4" />

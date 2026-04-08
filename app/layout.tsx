@@ -6,6 +6,8 @@ import { ThemeProvider } from "@/components/theme-provider"
 import { Web3Provider } from "@/components/web3-provider"
 import { Toaster } from "@/components/ui/toaster"
 import { Navbar } from "@/components/layout/navbar"
+import { WalletBalancesStrip } from "@/components/layout/wallet-balances-strip"
+import { DummyWalletBanner } from "@/components/layout/dummy-wallet-banner"
 import { Footer } from "@/components/layout/footer"
 
 const inter = Inter({ subsets: ["latin"] })
@@ -39,6 +41,8 @@ export default function RootLayout({
           <Web3Provider>
             <div className="flex flex-col min-h-screen">
               <Navbar />
+              <DummyWalletBanner />
+              <WalletBalancesStrip />
               <main className="flex-grow bg-lightblue-50">{children}</main>
               <Footer />
             </div>

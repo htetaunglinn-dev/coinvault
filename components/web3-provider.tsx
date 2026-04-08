@@ -1,36 +1,42 @@
 "use client"
 
 import type React from "react"
-import { createContext, useContext, useState, useEffect } from "react"
+import { createContext, useContext, useState, useEffect, useCallback, useRef } from "react"
 import { ethers } from "ethers"
 import { useToast } from "@/components/ui/use-toast"
+import { fetchWalletBalances } from "@/lib/wallet-balances"
+import { getDummyBalances, getDummyWalletAddress, isDummyWalletEnabled } from "@/lib/dummy-wallet"
 
-// Contract ABIs and addresses
 import dETHAbi from "@/lib/abis/dETH.json"
 import sETHAbi from "@/lib/abis/sETH.json"
 import governanceAbi from "@/lib/abis/governance.json"
 import stakingDashboardAbi from "@/lib/abis/stakingDashboard.json"
 
-// Contract addresses
-// Contract addresses (can be provided via env for different deployments)
 const DETH_ADDRESS = process.env.NEXT_PUBLIC_DETH_ADDRESS || "0x520d7dAB4A5bCE6ceA323470dbffCea14b78253a"
 const SETH_ADDRESS = process.env.NEXT_PUBLIC_SETH_ADDRESS || "0x16b0cD88e546a90DbE380A63EbfcB487A9A05D8e"
 const GOVERNANCE_ADDRESS = process.env.NEXT_PUBLIC_GOVERNANCE_ADDRESS || "0xD396FE92075716598FAC875D12E708622339FA3e"
 const STAKING_DASHBOARD_ADDRESS = process.env.NEXT_PUBLIC_STAKING_DASHBOARD_ADDRESS || "0xd33e9676463597AfFF5bB829796836631F4e2f1f"
 
-// Holesky testnet configuration (use NEXT_PUBLIC_ env vars on the client)
 const HOLESKY_CHAIN_ID = Number(process.env.NEXT_PUBLIC_HOLESKY_CHAIN_ID) || 17000
 const HOLESKY_RPC_URL = process.env.NEXT_PUBLIC_HOLESKY_RPC_URL || "https://holesky.drpc.org"
 
-// Warn when fallback values are used (helps developers notice missing env)
+const BLOCK_REFRESH_MS = 3000
+const FALLBACK_POLL_MS = 45_000
+const FOCUS_DEBOUNCE_MS = 500
+
 if (typeof window !== "undefined") {
-  if (!process.env.NEXT_PUBLIC_HOLESKY_RPC_URL) console.warn("Using fallback HOLESKY_RPC_URL; set NEXT_PUBLIC_HOLESKY_RPC_URL in .env.local for stability.")
-  if (!process.env.NEXT_PUBLIC_STAKING_DASHBOARD_ADDRESS) console.warn("Using fallback STAKING_DASHBOARD_ADDRESS; set NEXT_PUBLIC_STAKING_DASHBOARD_ADDRESS in .env.local if different.")
+  if (!process.env.NEXT_PUBLIC_HOLESKY_RPC_URL) {
+    console.warn("Using fallback HOLESKY_RPC_URL; set NEXT_PUBLIC_HOLESKY_RPC_URL in .env.local for stability.")
+  }
+  if (!process.env.NEXT_PUBLIC_STAKING_DASHBOARD_ADDRESS) {
+    console.warn("Using fallback STAKING_DASHBOARD_ADDRESS; set NEXT_PUBLIC_STAKING_DASHBOARD_ADDRESS in .env.local if different.")
+  }
 }
 
 type Web3ContextType = {
   account: string | null
   provider: ethers.JsonRpcProvider | null
+  browserProvider: ethers.BrowserProvider | null
   signer: ethers.JsonRpcSigner | null
   dETHContract: ethers.Contract | null
   sETHContract: ethers.Contract | null
@@ -42,11 +48,18 @@ type Web3ContextType = {
   chainId: number | null
   refreshBalances: () => Promise<void>
   networkName: string
+  ethBalance: string
+  dETHBalance: string
+  sETHBalance: string
+  balancesLoading: boolean
+  balancesError: string | null
+  isDummyWallet: boolean
 }
 
 const Web3Context = createContext<Web3ContextType>({
   account: null,
   provider: null,
+  browserProvider: null,
   signer: null,
   dETHContract: null,
   sETHContract: null,
@@ -58,6 +71,12 @@ const Web3Context = createContext<Web3ContextType>({
   chainId: null,
   refreshBalances: async () => {},
   networkName: "",
+  ethBalance: "0",
+  dETHBalance: "0",
+  sETHBalance: "0",
+  balancesLoading: false,
+  balancesError: null,
+  isDummyWallet: false,
 })
 
 export const useWeb3 = () => useContext(Web3Context)
@@ -65,6 +84,7 @@ export const useWeb3 = () => useContext(Web3Context)
 export const Web3Provider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [account, setAccount] = useState<string | null>(null)
   const [provider, setProvider] = useState<ethers.JsonRpcProvider | null>(null)
+  const [browserProvider, setBrowserProvider] = useState<ethers.BrowserProvider | null>(null)
   const [signer, setSigner] = useState<ethers.JsonRpcSigner | null>(null)
   const [dETHContract, setDETHContract] = useState<ethers.Contract | null>(null)
   const [sETHContract, setSETHContract] = useState<ethers.Contract | null>(null)
@@ -73,352 +93,363 @@ export const Web3Provider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isConnected, setIsConnected] = useState(false)
   const [chainId, setChainId] = useState<number | null>(null)
   const [networkName, setNetworkName] = useState("")
-  const [hasShownConnectToast, setHasShownConnectToast] = useState(false)
+  const [ethBalance, setEthBalance] = useState("0")
+  const [dETHBalance, setDETHBalance] = useState("0")
+  const [sETHBalance, setSETHBalance] = useState("0")
+  const [balancesLoading, setBalancesLoading] = useState(false)
+  const [balancesError, setBalancesError] = useState<string | null>(null)
+  const [isDummyWallet, setIsDummyWallet] = useState(false)
 
   const { toast } = useToast()
+  const hasShownConnectToastRef = useRef(false)
+  const accountRef = useRef<string | null>(null)
+  const providerRef = useRef<ethers.JsonRpcProvider | null>(null)
+  const browserProviderRef = useRef<ethers.BrowserProvider | null>(null)
+  const lastBlockRefreshRef = useRef(0)
+  const connectWalletRef = useRef<() => Promise<void>>(async () => {})
+  const disconnectWalletRef = useRef<() => void>(() => {})
 
-  // Function to get ETH balance directly from RPC
-  const getEthBalanceDirectly = async (address: string) => {
+  accountRef.current = account
+  providerRef.current = provider
+  browserProviderRef.current = browserProvider
+
+  const applyDummyConnection = useCallback(() => {
+    const b = getDummyBalances()
+    setIsDummyWallet(true)
+    setAccount(getDummyWalletAddress())
+    setNetworkName("Dummy (dev)")
+    setIsConnected(true)
+    setChainId(HOLESKY_CHAIN_ID)
+    setProvider(null)
+    setBrowserProvider(null)
+    setSigner(null)
+    setDETHContract(null)
+    setSETHContract(null)
+    setGovernanceContract(null)
+    setStakingDashboardContract(null)
+    setEthBalance(b.eth)
+    setDETHBalance(b.dETH)
+    setSETHBalance(b.sETH)
+    setBalancesError(null)
+    setBalancesLoading(false)
+    toast({
+      title: "Dummy wallet connected",
+      description: "UI-only mode — no MetaMask or RPC. Contract actions will not work.",
+    })
+  }, [toast])
+
+  const loadBalancesFrom = useCallback(
+    async (
+      addr: string,
+      readProvider: ethers.JsonRpcProvider,
+      ethProv: ethers.Provider | undefined,
+      silent: boolean,
+    ) => {
+      if (!silent) setBalancesLoading(true)
+      setBalancesError(null)
+      try {
+        const b = await fetchWalletBalances({
+          account: addr,
+          readProvider,
+          ethBalanceProvider: ethProv,
+          dETHAddress: DETH_ADDRESS,
+          sETHAddress: SETH_ADDRESS,
+          dETHAbi: dETHAbi as ethers.InterfaceAbi,
+          sETHAbi: sETHAbi as ethers.InterfaceAbi,
+        })
+        setEthBalance(b.ethBalance)
+        setDETHBalance(b.dETHBalance)
+        setSETHBalance(b.sETHBalance)
+      } catch (e) {
+        console.error("Error loading balances:", e)
+        setBalancesError(e instanceof Error ? e.message : "Failed to load balances")
+      } finally {
+        if (!silent) setBalancesLoading(false)
+      }
+    },
+    [],
+  )
+
+  const disconnectWallet = useCallback(() => {
+    setIsDummyWallet(false)
+    setAccount(null)
+    setSigner(null)
+    setProvider(null)
+    setBrowserProvider(null)
+    setDETHContract(null)
+    setSETHContract(null)
+    setGovernanceContract(null)
+    setStakingDashboardContract(null)
+    setIsConnected(false)
+    setChainId(null)
+    setNetworkName("")
+    hasShownConnectToastRef.current = false
+    setEthBalance("0")
+    setDETHBalance("0")
+    setSETHBalance("0")
+    setBalancesError(null)
+    setBalancesLoading(false)
+    toast({ title: "Wallet Disconnected", description: "Your wallet has been disconnected." })
+  }, [toast])
+
+  disconnectWalletRef.current = disconnectWallet
+
+  const refreshBalances = useCallback(async () => {
+    if (isDummyWallet) {
+      setBalancesLoading(true)
+      const b = getDummyBalances()
+      setEthBalance(b.eth)
+      setDETHBalance(b.dETH)
+      setSETHBalance(b.sETH)
+      setBalancesError(null)
+      setBalancesLoading(false)
+      return
+    }
+    const addr = accountRef.current
+    const prov = providerRef.current
+    const bp = browserProviderRef.current
+    if (!addr || !prov) return
+    await loadBalancesFrom(addr, prov, bp ?? undefined, false)
+  }, [isDummyWallet, loadBalancesFrom])
+
+  const connectWallet = useCallback(async () => {
+    if (typeof window === "undefined") return
+
+    if (isDummyWalletEnabled()) {
+      applyDummyConnection()
+      return
+    }
+
+    const ethereum = window.ethereum
+    if (!ethereum) {
+      console.warn(
+        "[CoinVault] No injected wallet. Install MetaMask or set NEXT_PUBLIC_DUMMY_WALLET=true for UI-only testing.",
+      )
+      return
+    }
+
     try {
-      // Create direct RPC provider
+      const accounts = (await ethereum.request({ method: "eth_requestAccounts" })) as string[]
+      const userAddress = accounts[0]
+      const chainIdHex = await ethereum.request({ method: "eth_chainId" })
+      const currentChainId = Number.parseInt(chainIdHex as string, 16)
+
+      if (currentChainId !== HOLESKY_CHAIN_ID) {
+        try {
+          await ethereum.request({
+            method: "wallet_switchEthereumChain",
+            params: [{ chainId: `0x${HOLESKY_CHAIN_ID.toString(16)}` }],
+          })
+        } catch (switchError: unknown) {
+          const err = switchError as { code?: number }
+          if (err.code === 4902) {
+            await ethereum.request({
+              method: "wallet_addEthereumChain",
+              params: [
+                {
+                  chainId: `0x${HOLESKY_CHAIN_ID.toString(16)}`,
+                  chainName: "Ethereum Testnet",
+                  nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
+                  rpcUrls: [HOLESKY_RPC_URL],
+                  blockExplorerUrls: ["https://holesky.etherscan.io"],
+                },
+              ],
+            })
+          } else {
+            throw switchError
+          }
+        }
+      }
+
       const directProvider = new ethers.JsonRpcProvider(HOLESKY_RPC_URL)
 
-      // Get balance
-      const balance = await directProvider.getBalance(address)
-      console.log("Direct ETH Balance check:", ethers.formatEther(balance), "ETH")
-
-      return ethers.formatEther(balance)
-    } catch (error) {
-      console.error("Error getting direct ETH balance:", error)
-      return "0"
-    }
-  }
-
-  // Ensure contracts are connected with the correct signer
-  const connectWallet = async () => {
-    if (typeof window !== "undefined" && window.ethereum) {
       try {
-        console.log("Connecting wallet...")
-
-        // Request account access
-        const accounts = await window.ethereum.request({
-          method: "eth_requestAccounts",
-        })
-
-        const userAddress = accounts[0]
-        console.log("Connected account:", userAddress)
-
-        // Check current chain ID
-        const chainIdHex = await window.ethereum.request({
-          method: "eth_chainId",
-        })
-        const currentChainId = Number.parseInt(chainIdHex, 16)
-        console.log("Current chain ID:", currentChainId)
-
-        // If not on the correct network, ask user to switch
-        if (currentChainId !== HOLESKY_CHAIN_ID) {
-          console.log("Not on the correct network, attempting to switch...")
-          try {
-            // Try to switch to the correct network
-            await window.ethereum.request({
-              method: "wallet_switchEthereumChain",
-              params: [{ chainId: `0x${HOLESKY_CHAIN_ID.toString(16)}` }],
-            })
-            console.log("Successfully switched network")
-          } catch (switchError: any) {
-            // If network hasn't been added, add it to wallet
-            if (switchError.code === 4902) {
-              console.log("Network not found, adding network...")
-              await window.ethereum.request({
-                method: "wallet_addEthereumChain",
-                params: [
-                  {
-                    chainId: `0x${HOLESKY_CHAIN_ID.toString(16)}`,
-                    chainName: "Ethereum Testnet",
-                    nativeCurrency: {
-                      name: "ETH",
-                      symbol: "ETH",
-                      decimals: 18,
-                    },
-                    rpcUrls: [HOLESKY_RPC_URL],
-                    blockExplorerUrls: ["https://holesky.etherscan.io"],
-                  },
-                ],
-              })
-              console.log("Network added")
-            } else {
-              throw switchError
-            }
-          }
+        const stakingCode = await directProvider.getCode(STAKING_DASHBOARD_ADDRESS)
+        if (!stakingCode || stakingCode === "0x") {
+          console.warn(
+            "[CoinVault] No bytecode at STAKING_DASHBOARD_ADDRESS on this RPC; check env and network.",
+          )
         }
+      } catch {
+        // non-fatal
+      }
 
-        // Create direct provider to RPC for reliable connection
-        const directProvider = new ethers.JsonRpcProvider(HOLESKY_RPC_URL)
-        console.log("Created direct provider to RPC")
-
-        // Verify contract bytecode exists at expected addresses
-        try {
-          const stakingCode = await directProvider.getCode(STAKING_DASHBOARD_ADDRESS)
-          console.log("StakingDashboard contract code:", stakingCode)
-          if (!stakingCode || stakingCode === "0x") {
-            toast({
-              title: "Contract Not Found",
-              description: "StakingDashboard contract not found at address on the configured RPC. Verify the address and network.",
-              variant: "destructive",
-            })
-            return
-          }
-        } catch (codeErr) {
-          console.warn("Failed to fetch contract code:", codeErr)
-        }
-
-        // Create browser provider for wallet interaction
-        const browserProvider = new ethers.BrowserProvider(window.ethereum)
-        console.log("Created browser provider")
-
-        // Get signer from browser provider
-        const web3Signer = await browserProvider.getSigner()
-        console.log("Got signer:", await web3Signer.getAddress())
-
-        // Get network information
-        const network = await directProvider.getNetwork()
-        console.log("Network info:", network.name, network.chainId)
-
-        setNetworkName("Connected")
-        setAccount(userAddress)
-        setProvider(directProvider)
-        setSigner(web3Signer)
-        setIsConnected(true)
-        setChainId(Number(network.chainId))
-
-        // Print contract addresses for debugging
-        console.log("Contract addresses:", {
-          dETH: DETH_ADDRESS,
-          sETH: SETH_ADDRESS,
-          governance: GOVERNANCE_ADDRESS,
-          stakingDashboard: STAKING_DASHBOARD_ADDRESS,
-        })
-
-        try {
-          // Initialize contracts with correct signer
-          const dETH = new ethers.Contract(DETH_ADDRESS, dETHAbi, web3Signer)
-          console.log("dETH contract initialized:", dETH.target)
-
-          const sETH = new ethers.Contract(SETH_ADDRESS, sETHAbi, web3Signer)
-          console.log("sETH contract initialized:", sETH.target)
-
-          const governance = new ethers.Contract(GOVERNANCE_ADDRESS, governanceAbi, web3Signer)
-          console.log("Governance contract initialized:", governance.target)
-
-          const stakingDashboard = new ethers.Contract(STAKING_DASHBOARD_ADDRESS, stakingDashboardAbi, web3Signer)
-          console.log("StakingDashboard contract initialized:", stakingDashboard.target)
-
-          setDETHContract(dETH)
-          setSETHContract(sETH)
-          setGovernanceContract(governance)
-          setStakingDashboardContract(stakingDashboard)
-        } catch (contractError) {
-          console.error("Error initializing contracts:", contractError)
-          toast({
-            title: "Contract Initialization Error",
-            description: "There was an error initializing the smart contracts.",
-            variant: "destructive",
-          })
-        }
-
-        // Get ETH balance directly from RPC
-        const directBalance = await getEthBalanceDirectly(userAddress)
-        console.log("Set ETH balance to:", directBalance)
-
-        // Get dETH and sETH balances if contracts are available
-        try {
-          const dETH = new ethers.Contract(DETH_ADDRESS, dETHAbi, directProvider)
-          const dETHBal = await dETH.balanceOf(userAddress)
-          console.log("dETH balance:", ethers.formatEther(dETHBal))
-        } catch (error) {
-          console.error("Error getting dETH balance:", error)
-        }
-
-        try {
-          const sETH = new ethers.Contract(SETH_ADDRESS, sETHAbi, directProvider)
-          const sETHBal = await sETH.balanceOf(userAddress)
-          console.log("sETH balance:", ethers.formatEther(sETHBal))
-        } catch (error) {
-          console.error("Error getting sETH balance:", error)
-        }
-
-        // Only show toast when first connected
-        if (!hasShownConnectToast) {
-          toast({
-            title: "Wallet Connected",
-            description: `Connected to ${userAddress.substring(0, 6)}...${userAddress.substring(38)}`,
-          })
-          setHasShownConnectToast(true)
-        }
-      } catch (error) {
-        console.error("Error connecting wallet:", error)
+      if (!userAddress) {
         toast({
-          title: "Connection Failed",
-          description: "Failed to connect wallet. Please try again.",
+          title: "No account",
+          description: "Wallet did not return an address.",
+          variant: "destructive",
+        })
+        return
+      }
+
+      const browserProv = new ethers.BrowserProvider(ethereum)
+      const web3Signer = await browserProv.getSigner()
+      const network = await directProvider.getNetwork()
+
+      setNetworkName("Connected")
+      setAccount(userAddress)
+      setProvider(directProvider)
+      setBrowserProvider(browserProv)
+      setSigner(web3Signer)
+      setIsConnected(true)
+      setChainId(Number(network.chainId))
+
+      try {
+        setDETHContract(new ethers.Contract(DETH_ADDRESS, dETHAbi, web3Signer))
+        setSETHContract(new ethers.Contract(SETH_ADDRESS, sETHAbi, web3Signer))
+        setGovernanceContract(new ethers.Contract(GOVERNANCE_ADDRESS, governanceAbi, web3Signer))
+        setStakingDashboardContract(
+          new ethers.Contract(STAKING_DASHBOARD_ADDRESS, stakingDashboardAbi, web3Signer),
+        )
+      } catch (contractError) {
+        console.error("Error initializing contracts:", contractError)
+        toast({
+          title: "Contract Initialization Error",
+          description: "There was an error initializing the smart contracts.",
           variant: "destructive",
         })
       }
-    } else {
+
+      await loadBalancesFrom(userAddress, directProvider, browserProv, false)
+
+      if (!hasShownConnectToastRef.current) {
+        toast({
+          title: "Wallet Connected",
+          description: `Connected to ${userAddress.substring(0, 6)}...${userAddress.substring(38)}`,
+        })
+        hasShownConnectToastRef.current = true
+      }
+    } catch (error) {
+      console.error("Error connecting wallet:", error)
       toast({
-        title: "Metamask Not Found",
-        description: "Please install Metamask to use this application",
+        title: "Connection Failed",
+        description: "Failed to connect wallet. Please try again.",
         variant: "destructive",
       })
     }
-  }
+  }, [toast, loadBalancesFrom, applyDummyConnection])
 
-  const disconnectWallet = () => {
-    setAccount(null)
-    setSigner(null)
-    setIsConnected(false)
-    setHasShownConnectToast(false)
+  connectWalletRef.current = connectWallet
 
-    toast({
-      title: "Wallet Disconnected",
-      description: "Your wallet has been disconnected.",
-    })
-  }
+  useEffect(() => {
+    if (isDummyWalletEnabled()) return
 
-  const refreshBalances = async () => {
-    if (account) {
-      try {
-        console.log("Refreshing balances for account:", account)
+    const eth = window.ethereum
+    if (!eth) return
 
-        // Get ETH balance directly from RPC
-        const directBalance = await getEthBalanceDirectly(account)
-        console.log("Updated ETH balance:", directBalance)
+    const handleAccountsChanged = (accounts: unknown) => {
+      const list = accounts as string[]
+      if (list.length === 0) {
+        disconnectWalletRef.current()
+        return
+      }
+      void connectWalletRef.current()
+    }
 
-        // Get dETH balance if contract is available
-        if (provider) {
-          try {
-            const dETH = new ethers.Contract(DETH_ADDRESS, dETHAbi, provider)
-            const dETHBal = await dETH.balanceOf(account)
-            console.log("Updated dETH balance:", ethers.formatEther(dETHBal))
-          } catch (error) {
-            console.error("Error refreshing dETH balance:", error)
-          }
-        }
-
-        // Get sETH balance if contract is available
-        if (provider) {
-          try {
-            const sETH = new ethers.Contract(SETH_ADDRESS, sETHAbi, provider)
-            const sETHBal = await sETH.balanceOf(account)
-            console.log("Updated sETH balance:", ethers.formatEther(sETHBal))
-          } catch (error) {
-            console.error("Error refreshing sETH balance:", error)
-          }
-        }
-      } catch (error) {
-        console.error("Error refreshing balances:", error)
+    const handleChainChanged = (chainIdHex: unknown) => {
+      const newChainId = Number.parseInt(chainIdHex as string, 16)
+      setChainId(newChainId)
+      if (newChainId !== HOLESKY_CHAIN_ID) {
+        toast({
+          title: "Wrong Network",
+          description: "Please switch to the correct network",
+          variant: "destructive",
+        })
+        setIsConnected(false)
+        setNetworkName("")
+        hasShownConnectToastRef.current = false
+        setProvider(null)
+        setBrowserProvider(null)
+        setSigner(null)
+        setDETHContract(null)
+        setSETHContract(null)
+        setGovernanceContract(null)
+        setStakingDashboardContract(null)
+        setEthBalance("0")
+        setDETHBalance("0")
+        setSETHBalance("0")
+        setBalancesError(null)
+      } else {
+        setNetworkName("Connected")
+        void connectWalletRef.current()
       }
     }
-  }
 
-  // Listen for account changes
-  useEffect(() => {
-    if (typeof window !== "undefined" && window.ethereum) {
-      window.ethereum.on("accountsChanged", async (accounts: string[]) => {
-        console.log("Account changed:", accounts)
-        if (accounts.length > 0) {
-          setAccount(accounts[0])
-
-          // Get ETH balance directly from RPC
-          const directBalance = await getEthBalanceDirectly(accounts[0])
-          console.log("Updated ETH balance after account change:", directBalance)
-
-          refreshBalances()
-        } else {
-          setAccount(null)
-          setIsConnected(false)
-          setHasShownConnectToast(false)
-        }
-      })
-
-      // Add listener for chain changes
-      window.ethereum.on("chainChanged", async (chainId: string) => {
-        const newChainId = Number.parseInt(chainId, 16)
-        console.log("Chain changed to:", newChainId)
-        setChainId(newChainId)
-
-        if (newChainId !== HOLESKY_CHAIN_ID) {
-          toast({
-            title: "Wrong Network",
-            description: "Please switch to the correct network",
-            variant: "destructive",
-          })
-          setIsConnected(false)
-          setNetworkName("")
-          setHasShownConnectToast(false)
-        } else {
-          setNetworkName("Connected")
-          if (account) {
-            // If there's already a connected account, refresh data
-            const directBalance = await getEthBalanceDirectly(account)
-            console.log("Updated ETH balance after chain change:", directBalance)
-            refreshBalances()
-          }
-        }
-      })
-    }
-
+    eth.on("accountsChanged", handleAccountsChanged)
+    eth.on("chainChanged", handleChainChanged)
     return () => {
-      if (typeof window !== "undefined" && window.ethereum) {
-        window.ethereum.removeAllListeners()
-      }
+      eth.removeListener("accountsChanged", handleAccountsChanged)
+      eth.removeListener("chainChanged", handleChainChanged)
     }
-  }, [account])
+  }, [toast])
 
-  // Auto connect if previously connected
   useEffect(() => {
-    const checkConnection = async () => {
-      if (typeof window !== "undefined" && window.ethereum) {
-        try {
-          const accounts = await window.ethereum.request({
-            method: "eth_accounts",
-          })
-          if (accounts.length > 0) {
-            console.log("Auto-connecting previously connected account")
-            connectWallet()
-          }
-        } catch (error) {
-          console.error("Error checking connection:", error)
-        }
+    if (isDummyWalletEnabled()) return
+    const eth = window.ethereum
+    if (!eth) return
+    void (async () => {
+      try {
+        const accounts = (await eth.request({ method: "eth_accounts" })) as string[]
+        if (accounts.length > 0) await connectWalletRef.current()
+      } catch (error) {
+        console.error("Error checking connection:", error)
       }
-    }
-
-    checkConnection()
+    })()
   }, [])
 
-  // Refresh balances periodically
   useEffect(() => {
-    let intervalId: NodeJS.Timeout
+    if (isDummyWallet || !provider || !isConnected || !account) return
 
-    if (isConnected && account) {
-      // Refresh balances every 15 seconds
-      intervalId = setInterval(() => {
-        console.log("Periodic balance refresh")
-        refreshBalances()
-      }, 15000)
+    const runSilentRefresh = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return
+      const addr = accountRef.current
+      const prov = providerRef.current
+      const bp = browserProviderRef.current
+      if (!addr || !prov) return
+      void loadBalancesFrom(addr, prov, bp ?? undefined, true)
     }
+
+    const onBlock = () => {
+      const now = Date.now()
+      if (now - lastBlockRefreshRef.current < BLOCK_REFRESH_MS) return
+      lastBlockRefreshRef.current = now
+      runSilentRefresh()
+    }
+
+    provider.on("block", onBlock)
+
+    const pollId = window.setInterval(() => {
+      if (document.visibilityState === "visible") runSilentRefresh()
+    }, FALLBACK_POLL_MS)
+
+    let focusTimer: ReturnType<typeof setTimeout> | undefined
+    const onFocus = () => {
+      if (focusTimer) clearTimeout(focusTimer)
+      focusTimer = setTimeout(runSilentRefresh, FOCUS_DEBOUNCE_MS)
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") runSilentRefresh()
+    }
+
+    window.addEventListener("focus", onFocus)
+    document.addEventListener("visibilitychange", onVisibility)
 
     return () => {
-      if (intervalId) {
-        clearInterval(intervalId)
-      }
+      provider.off("block", onBlock)
+      window.clearInterval(pollId)
+      window.removeEventListener("focus", onFocus)
+      document.removeEventListener("visibilitychange", onVisibility)
+      if (focusTimer) clearTimeout(focusTimer)
     }
-  }, [isConnected, account])
+  }, [isDummyWallet, provider, isConnected, account, loadBalancesFrom])
 
   return (
     <Web3Context.Provider
       value={{
         account,
         provider,
+        browserProvider,
         signer,
         dETHContract,
         sETHContract,
@@ -430,6 +461,12 @@ export const Web3Provider: React.FC<{ children: React.ReactNode }> = ({ children
         chainId,
         refreshBalances,
         networkName,
+        ethBalance,
+        dETHBalance,
+        sETHBalance,
+        balancesLoading,
+        balancesError,
+        isDummyWallet,
       }}
     >
       {children}
